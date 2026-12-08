@@ -1,0 +1,683 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aurora Ice League</title>
+<style>
+  html,body{margin:0;padding:0;background:#04101f;height:100%;overflow:hidden}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(1200px 700px at 50% 0%,#0a2a4a,#04101f 70%)}
+  canvas{display:block;box-shadow:0 18px 60px rgba(0,0,0,.55);border-radius:10px}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="1280" height="800"></canvas></div>
+<script>
+'use strict';
+/* Aurora Ice League — arctic night soccer on ice.
+   Ice physics: low friction, long drifts, fast ball, Shift = brake (ice spray).
+   AURORA (you, teal/green, attack right) vs FROST (AI, violet/white). */
+const cv=document.getElementById('c'), ctx=cv.getContext('2d');
+const W=1280,H=800;
+function fit(){const s=Math.min(innerWidth/W,innerHeight/H);cv.style.width=(W*s)+'px';cv.style.height=(H*s)+'px';}
+addEventListener('resize',fit);fit();
+
+// ---- pitch geometry ----
+const P={x:96,y:158,w:1088,h:548};            // ice rink / pitch
+const CX=P.x+P.w/2, CY=P.y+P.h/2;
+const GOAL_H=132, GOAL_D=34;                   // goal mouth height, depth
+const MATCH=90;                                // seconds of real time = 90 minutes
+
+// ---- deterministic helpers (seeded, so ?shot= renders are stable) ----
+function rng(seed){let s=seed>>>0;return()=>{s=(s*1664525+1013904223)>>>0;return s/4294967296;};}
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const lerp=(a,b,t)=>a+(b-a)*t;
+
+// stars + snowflakes, seeded once
+const stars=[],flakes=[];
+{const r=rng(20261207);
+ for(let i=0;i<170;i++)stars.push({x:r()*W,y:r()*210,r:r()*1.6+.4,tw:r()*6.28});
+ for(let i=0;i<220;i++)flakes.push({x:r()*W,y:r()*H,r:r()*2.4+.8,sp:18+r()*38,ph:r()*6.28});}
+// pine trees along the back + sides (seeded layout, snow-capped)
+const pines=[];
+{const r=rng(777);
+ for(let x=18;x<W-10;x+=34+r()*30)pines.push({x:x,y:162+r()*8,s:.5+r()*.45});
+ for(let i=0;i<7;i++){pines.push({x:14+r()*46,y:250+i*78+r()*20,s:.9+r()*.5});
+                      pines.push({x:W-60+r()*46,y:250+i*78+r()*20,s:.9+r()*.5});}}
+
+// ---- teams: 5v5  (GK, 2 backs, mid, forward) ----
+const FORM=[ // home spots as fractions of pitch, for a team attacking +x
+  {role:'GK', fx:.045,fy:.50},
+  {role:'DF', fx:.22, fy:.28},
+  {role:'DF', fx:.22, fy:.72},
+  {role:'MF', fx:.42, fy:.50},
+  {role:'FW', fx:.60, fy:.50},
+];
+function makeTeam(side){ // side 0 = AURORA (attacks right), 1 = FROST (attacks left)
+  return FORM.map((f,i)=>{
+    const fx=side===0?f.fx:1-f.fx;
+    return {team:side,idx:i,role:f.role,
+      hx:P.x+fx*P.w, hy:P.y+f.fy*P.h,
+      x:0,y:0,vx:0,vy:0,face:side===0?0:Math.PI,
+      trail:[],kickCd:0,braking:false,spray:0};
+  });
+}
+let aurora=makeTeam(0), frost=makeTeam(1);
+let players=aurora.concat(frost);
+const ball={x:CX,y:CY,vx:0,vy:0,r:11,owner:null,spin:0,trail:[]};
+
+let state='start';        // start | play | goal | pause | end
+let score=[0,0], clock=0, goalTimer=0, goalTeam=0, lastScorer='';
+let controlled=aurora[4], switchCd=0, shake=0, tGlobal=0;
+let msg='', msgTimer=0;
+const keys={};
+
+// ---- audio (WebAudio, no files; created on first input) ----
+let AC=null;
+function audio(){if(!AC){try{AC=new (window.AudioContext||window.webkitAudioContext)();}catch(e){}}if(AC&&AC.state==='suspended')AC.resume();}
+function tone(f,d,type,vol,slide){
+  if(!AC)return;const o=AC.createOscillator(),g=AC.createGain();
+  o.type=type||'sine';o.frequency.value=f;
+  if(slide)o.frequency.exponentialRampToValueAtTime(slide,AC.currentTime+d);
+  g.gain.setValueAtTime(vol||.08,AC.currentTime);
+  g.gain.exponentialRampToValueAtTime(.0001,AC.currentTime+d);
+  o.connect(g).connect(AC.destination);o.start();o.stop(AC.currentTime+d);
+}
+const sKick=()=>tone(150,.09,'triangle',.12,70);
+const sWhistle=n=>{for(let i=0;i<n;i++)setTimeout(()=>tone(2200,.16,'square',.035),i*210);};
+const sGoal=()=>{[523,659,784,1046].forEach((f,i)=>setTimeout(()=>tone(f,.32,'triangle',.11),i*110));};
+
+// ---- match flow ----
+function kickoff(conceded){
+  for(const p of players){p.x=p.hx;p.y=p.hy;p.vx=p.vy=0;p.trail.length=0;p.kickCd=0;
+    p.face=p.team===0?0:Math.PI;}
+  ball.x=CX;ball.y=CY;ball.vx=ball.vy=0;ball.trail.length=0;
+  // team that conceded gets the ball at centre
+  const taker=(conceded===0?aurora:frost)[4];
+  taker.x=CX+(conceded===0?-26:26);taker.y=CY;
+  ball.owner=taker;ball.x=taker.x+(conceded===0?18:-18);
+  controlled=nearestAurora();
+}
+function resetMatch(){score=[0,0];clock=0;kickoff(0);state='play';msg='KICK OFF!';msgTimer=1.4;sWhistle(1);}
+function nearestAurora(){
+  let best=aurora[4],bd=1e9;
+  for(const p of aurora){if(p.role==='GK')continue;const d=dist(p,ball);if(d<bd){bd=d;best=p;}}
+  return best;
+}
+function onGoal(team){
+  score[team]++;goalTeam=team;state='goal';goalTimer=2.4;shake=9;
+  lastScorer=team===0?'AURORA scores under the northern lights!':'FROST strikes back in the snow!';
+  ball.owner=null;sGoal();sWhistle(1);
+}
+
+// ---- actions ----
+function kick(p,tx,ty,power){
+  const dx=tx-ball.x,dy=ty-ball.y,d=Math.hypot(dx,dy)||1;
+  ball.vx=dx/d*power+p.vx*.25;ball.vy=dy/d*power+p.vy*.25;
+  ball.owner=null;p.kickCd=.35;sKick();
+}
+function passBall(p){
+  const mates=(p.team===0?aurora:frost).filter(m=>m!==p&&m.role!=='GK');
+  // prefer a mate ahead in the facing direction, else the most open one
+  let best=null,bs=-1e9;
+  for(const m of mates){
+    const ahead=(m.x-p.x)*(p.team===0?1:-1);
+    const open=Math.min(...players.filter(q=>q.team!==p.team).map(q=>dist(q,m)));
+    const s=ahead*1.4+open*.8-dist(p,m)*.35;
+    if(s>bs){bs=s;best=m;}
+  }
+  if(best){ // lead the pass a little — the ice does the rest
+    kick(p,best.x+best.vx*.35,best.y+best.vy*.35,clamp(dist(p,best)*1.9,300,640));
+    if(p.team===0)controlled=best;
+  }
+}
+function shootBall(p){
+  const gx=p.team===0?P.x+P.w:P.x;
+  const aimY=CY+(keys['KeyW']||keys['ArrowUp']?-44:keys['KeyS']||keys['ArrowDown']?44:(Math.random()*70-35));
+  kick(p,gx,clamp(aimY,CY-GOAL_H/2+12,CY+GOAL_H/2-12),880);
+}
+
+// ---- AI ----
+function aiTarget(p){
+  // home spot drifts with the ball (team shape slides on the ice)
+  const shiftX=(ball.x-CX)*.34, shiftY=(ball.y-CY)*.22;
+  let tx=p.hx+shiftX, ty=p.hy+shiftY;
+  const mates=p.team===0?aurora:frost, opps=p.team===0?frost:aurora;
+  const iAmClosest=mates.filter(m=>m.role!=='GK').every(m=>dist(m,ball)>=dist(p,ball)-1);
+  if(p.role==='GK'){
+    tx=p.team===0?P.x+34:P.x+P.w-34;
+    ty=clamp(CY+(ball.y-CY)*.55,CY-GOAL_H/2-26,CY+GOAL_H/2+26);
+    if(dist(p,ball)<120&&!ball.owner){tx=ball.x;ty=ball.y;} // rush a loose ball
+  }else if(ball.owner===p){
+    // dribble toward the target goal, veering away from the nearest chaser
+    const gx=p.team===0?P.x+P.w:P.x;
+    tx=gx;ty=CY+Math.sin(tGlobal*1.3+p.idx)*70;
+    const chaser=opps.reduce((a,q)=>dist(q,p)<dist(a,p)?q:a,opps[0]);
+    if(dist(chaser,p)<95)ty+= (p.y<chaser.y?-130:130);
+  }else if(!ball.owner||ball.owner.team!==p.team){
+    if(iAmClosest){tx=ball.x+ball.vx*.12;ty=ball.y+ball.vy*.12;} // press / chase loose ball
+  }else{
+    // teammate has it: make a run into space ahead
+    tx=p.hx+shiftX+(p.team===0?70:-70);ty=p.hy+shiftY*1.4;
+  }
+  return {x:clamp(tx,P.x+16,P.x+P.w-16),y:clamp(ty,P.y+16,P.y+P.h-16)};
+}
+function aiDecide(p,dt){
+  if(ball.owner!==p||p.kickCd>0)return;
+  const gx=p.team===0?P.x+P.w:P.x;
+  const dGoal=Math.hypot(gx-p.x,CY-p.y);
+  const pressure=Math.min(...players.filter(q=>q.team!==p.team).map(q=>dist(q,p)));
+  if(p.role==='GK'){passBall(p);return;}
+  if(dGoal<330&&Math.abs(p.y-CY)<230){shootBall(p);return;}
+  if(pressure<78&&Math.random()<dt*2.2)passBall(p);
+  else if(Math.random()<dt*.25&&dGoal<560)passBall(p);
+}
+
+// ---- physics: the ice ----
+function movePlayer(p,ax,ay,dt,brake){
+  const ACC=brake?0:560;
+  p.vx+=ax*ACC*dt;p.vy+=ay*ACC*dt;
+  // ice friction is tiny: you keep sliding unless you brake
+  const fr=brake?Math.pow(.0018,dt):Math.pow(.42,dt);
+  p.vx*=fr;p.vy*=fr;
+  const sp=Math.hypot(p.vx,p.vy), MAX=brake?400:318;
+  if(sp>MAX){p.vx*=MAX/sp;p.vy*=MAX/sp;}
+  p.x+=p.vx*dt;p.y+=p.vy*dt;
+  if(sp>24)p.face=Math.atan2(p.vy,p.vx);
+  p.braking=brake&&sp>60;
+  if(p.braking)p.spray=Math.min(1,p.spray+dt*7);else p.spray=Math.max(0,p.spray-dt*4);
+  // rink boards: bounce softly off the ice edge (goals are openings)
+  const inMouth=Math.abs(p.y-CY)<GOAL_H/2;
+  if(p.x<P.x+14&&!inMouth){p.x=P.x+14;p.vx=Math.abs(p.vx)*.35;}
+  if(p.x>P.x+P.w-14&&!inMouth){p.x=P.x+P.w-14;p.vx=-Math.abs(p.vx)*.35;}
+  if(p.y<P.y+14){p.y=P.y+14;p.vy=Math.abs(p.vy)*.35;}
+  if(p.y>P.y+P.h-14){p.y=P.y+P.h-14;p.vy=-Math.abs(p.vy)*.35;}
+  p.x=clamp(p.x,P.x-GOAL_D,P.x+P.w+GOAL_D);
+  // skate trail etched in the ice
+  p.trail.push({x:p.x,y:p.y+13,a:clamp(sp/300,0,1)});
+  if(p.trail.length>26)p.trail.shift();
+  for(const t of p.trail)t.a*=.94;
+  p.kickCd=Math.max(0,p.kickCd-dt);
+}
+function stepBall(dt){
+  if(ball.owner){
+    const o=ball.owner;
+    const tx=o.x+Math.cos(o.face)*24, ty=o.y+Math.sin(o.face)*24;
+    ball.x=lerp(ball.x,tx,1-Math.pow(.0001,dt));
+    ball.y=lerp(ball.y,ty,1-Math.pow(.0001,dt));
+    ball.vx=o.vx;ball.vy=o.vy;
+  }else{
+    ball.x+=ball.vx*dt;ball.y+=ball.vy*dt;
+    const fr=Math.pow(.30,dt);           // ball glides far on ice
+    ball.vx*=fr;ball.vy*=fr;
+    ball.spin+=Math.hypot(ball.vx,ball.vy)*dt*.06;
+    const inMouth=Math.abs(ball.y-CY)<GOAL_H/2-4;
+    // goal?
+    if(ball.x<P.x-6&&inMouth)return onGoal(1);
+    if(ball.x>P.x+P.w+6&&inMouth)return onGoal(0);
+    // posts
+    for(const px of [P.x,P.x+P.w])for(const py of [CY-GOAL_H/2,CY+GOAL_H/2]){
+      const d=Math.hypot(ball.x-px,ball.y-py);
+      if(d<ball.r+5&&d>0){const nx=(ball.x-px)/d,ny=(ball.y-py)/d;
+        const dot=ball.vx*nx+ball.vy*ny;
+        ball.vx-=2*dot*nx;ball.vy-=2*dot*ny;ball.vx*=.72;ball.vy*=.72;
+        ball.x=px+nx*(ball.r+6);ball.y=py+ny*(ball.r+6);tone(900,.08,'square',.05);}
+    }
+    // boards
+    if(ball.x<P.x+ball.r&&!inMouth){ball.x=P.x+ball.r;ball.vx=Math.abs(ball.vx)*.68;}
+    if(ball.x>P.x+P.w-ball.r&&!inMouth){ball.x=P.x+P.w-ball.r;ball.vx=-Math.abs(ball.vx)*.68;}
+    if(ball.y<P.y+ball.r){ball.y=P.y+ball.r;ball.vy=Math.abs(ball.vy)*.68;}
+    if(ball.y>P.y+P.h-ball.r){ball.y=P.y+P.h-ball.r;ball.vy=-Math.abs(ball.vy)*.68;}
+    ball.x=clamp(ball.x,P.x-GOAL_D,P.x+P.w+GOAL_D);
+  }
+  ball.trail.push({x:ball.x,y:ball.y});
+  if(ball.trail.length>14)ball.trail.shift();
+  // possession / tackles
+  for(const p of players){
+    if(p.kickCd>0)continue;
+    const d=dist(p,ball);
+    if(!ball.owner&&d<26&&Math.hypot(ball.vx,ball.vy)<560){
+      ball.owner=p;ball.vx=ball.vy=0;
+      if(p.team===0&&p.role!=='GK')controlled=p;
+      break;
+    }
+    if(ball.owner&&ball.owner.team!==p.team&&d<27){
+      // steal: likelier when arriving fast / owner is slow
+      const rel=Math.hypot(p.vx-ball.owner.vx,p.vy-ball.owner.vy);
+      if(Math.random()<.028+rel*.00022){
+        ball.owner=p;p.kickCd=.25;
+        if(p.team===0&&p.role!=='GK')controlled=p;
+        msg='ICE STEAL!';msgTimer=.8;tone(660,.1,'triangle',.07,990);
+        break;
+      }
+    }
+  }
+}
+
+// ---- update ----
+function update(dt){
+  tGlobal+=dt;shake=Math.max(0,shake-dt*26);
+  msgTimer=Math.max(0,msgTimer-dt);switchCd=Math.max(0,switchCd-dt);
+  if(state==='goal'){goalTimer-=dt;stepBall(dt*.25);
+    if(goalTimer<=0){if(clock>=MATCH){state='end';sWhistle(3);}else{state='play';kickoff(goalTeam===0?1:0);}}
+    return;}
+  if(state!=='play')return;
+  clock+=dt;
+  if(clock>=MATCH){clock=MATCH;state='end';sWhistle(3);return;}
+
+  // human input
+  let ax=0,ay=0;
+  if(keys['KeyA']||keys['ArrowLeft'])ax-=1;
+  if(keys['KeyD']||keys['ArrowRight'])ax+=1;
+  if(keys['KeyW']||keys['ArrowUp'])ay-=1;
+  if(keys['KeyS']||keys['ArrowDown'])ay+=1;
+  const m=Math.hypot(ax,ay);if(m>0){ax/=m;ay/=m;}
+  const brake=!!(keys['ShiftLeft']||keys['ShiftRight']);
+  movePlayer(controlled,ax,ay,dt,brake);
+
+  for(const p of players){
+    if(p===controlled)continue;
+    const t=aiTarget(p);
+    const dx=t.x-p.x,dy=t.y-p.y,d=Math.hypot(dx,dy);
+    const want=d>8?1:0;
+    // AI brakes when it must turn sharply on the ice
+    const dot=d>0?(p.vx*dx+p.vy*dy)/(Math.hypot(p.vx,p.vy)*d+1):1;
+    movePlayer(p,d>0?dx/d*want:0,d>0?dy/d*want:0,dt,dot<-.25&&Math.hypot(p.vx,p.vy)>190);
+    aiDecide(p,dt);
+  }
+  // gentle separation so skaters don't stack
+  for(let i=0;i<players.length;i++)for(let j=i+1;j<players.length;j++){
+    const a=players[i],b=players[j],dx=b.x-a.x,dy=b.y-a.y,d=Math.hypot(dx,dy);
+    if(d>0&&d<30){const push=(30-d)*.5;a.x-=dx/d*push;a.y-=dy/d*push;b.x+=dx/d*push;b.y+=dy/d*push;}
+  }
+  stepBall(dt);
+}
+
+// ---- drawing ----
+function rr(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+function text(s,x,y,size,color,align,weight){
+  ctx.font=(weight||'700')+' '+size+'px "Trebuchet MS",Verdana,sans-serif';
+  ctx.textAlign=align||'center';ctx.textBaseline='middle';ctx.fillStyle=color;ctx.fillText(s,x,y);
+}
+function drawSky(t){
+  const g=ctx.createLinearGradient(0,0,0,240);
+  g.addColorStop(0,'#020b1e');g.addColorStop(.55,'#07263f');g.addColorStop(1,'#0d3d57');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,240);
+  for(const s of stars){ctx.globalAlpha=.45+.5*Math.abs(Math.sin(t*1.4+s.tw));
+    ctx.fillStyle='#dff4ff';ctx.beginPath();ctx.arc(s.x,s.y,s.r,0,6.29);ctx.fill();}
+  ctx.globalAlpha=1;
+  // moon + halo
+  const mg=ctx.createRadialGradient(1128,62,8,1128,62,86);
+  mg.addColorStop(0,'rgba(220,240,255,.5)');mg.addColorStop(1,'rgba(220,240,255,0)');
+  ctx.fillStyle=mg;ctx.fillRect(1020,-30,220,200);
+  ctx.fillStyle='#eef7ff';ctx.beginPath();ctx.arc(1128,62,27,0,6.29);ctx.fill();
+  ctx.fillStyle='rgba(170,200,225,.55)';
+  for(const c of [[1118,54,6],[1138,72,4],[1130,48,3]]){ctx.beginPath();ctx.arc(c[0],c[1],c[2],0,6.29);ctx.fill();}
+  // aurora ribbons: layered sine curtains, green into violet
+  const ribbons=[
+    {base:44,amp:24,col:'rgba(64,255,170,',a:.5,w:70,ph:0},
+    {base:78,amp:32,col:'rgba(46,230,200,',a:.36,w:88,ph:1.7},
+    {base:30,amp:18,col:'rgba(168,110,255,',a:.34,w:56,ph:3.4},
+    {base:112,amp:26,col:'rgba(90,255,140,',a:.24,w:72,ph:5.1}];
+  for(const rb of ribbons){
+    ctx.beginPath();
+    for(let x=0;x<=W;x+=16){
+      const y=rb.base+Math.sin(x*.006+t*.55+rb.ph)*rb.amp+Math.sin(x*.017-t*.8+rb.ph)*9;
+      x===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
+    }
+    for(let x=W;x>=0;x-=16){
+      const y=rb.base+rb.w+Math.sin(x*.006+t*.55+rb.ph)*rb.amp+Math.sin(x*.013-t*.6+rb.ph)*14;
+      ctx.lineTo(x,y);
+    }
+    ctx.closePath();
+    const ag=ctx.createLinearGradient(0,rb.base-30,0,rb.base+rb.w+40);
+    ag.addColorStop(0,rb.col+'0)');ag.addColorStop(.35,rb.col+rb.a+')');ag.addColorStop(1,rb.col+'0)');
+    ctx.fillStyle=ag;ctx.fill();
+  }
+  // distant snowy mountains
+  ctx.fillStyle='#123a56';ctx.beginPath();ctx.moveTo(0,196);
+  const peaks=[[0,196],[120,128],[235,182],[360,116],[500,178],[640,124],[780,184],[905,120],[1040,180],[1160,132],[1280,186]];
+  for(const p of peaks)ctx.lineTo(p[0],p[1]);
+  ctx.lineTo(W,240);ctx.lineTo(0,240);ctx.closePath();ctx.fill();
+  ctx.fillStyle='rgba(235,248,255,.9)';
+  for(const p of peaks.slice(1,-1)){ctx.beginPath();ctx.moveTo(p[0]-22,p[1]+26);ctx.lineTo(p[0],p[1]);ctx.lineTo(p[0]+22,p[1]+26);
+    ctx.lineTo(p[0]+8,p[1]+18);ctx.lineTo(p[0],p[1]+26);ctx.lineTo(p[0]-9,p[1]+17);ctx.closePath();ctx.fill();}
+}
+function drawPine(x,y,s){
+  ctx.fillStyle='#4a3220';ctx.fillRect(x-3*s,y-8*s,6*s,10*s);
+  const tiers=[[30,44],[24,36],[17,28]];
+  let ty=y-6*s;
+  for(const [w,h] of tiers){
+    ctx.fillStyle='#0d3d33';ctx.beginPath();
+    ctx.moveTo(x-w*s,ty);ctx.lineTo(x,ty-h*s);ctx.lineTo(x+w*s,ty);ctx.closePath();ctx.fill();
+    ctx.fillStyle='rgba(240,250,255,.92)';ctx.beginPath();
+    ctx.moveTo(x-w*.52*s,ty-h*.46*s);ctx.lineTo(x,ty-h*s);ctx.lineTo(x+w*.52*s,ty-h*.46*s);
+    ctx.lineTo(x+w*.2*s,ty-h*.55*s);ctx.lineTo(x,ty-h*.42*s);ctx.lineTo(x-w*.2*s,ty-h*.55*s);
+    ctx.closePath();ctx.fill();
+    ty-=h*.62*s;
+  }
+}
+function drawIgloo(x,y,s,flip){
+  ctx.save();ctx.translate(x,y);ctx.scale(flip?-s:s,s);
+  ctx.fillStyle='#dceef8';ctx.beginPath();ctx.arc(0,0,44,Math.PI,0);ctx.closePath();ctx.fill();
+  ctx.strokeStyle='rgba(120,170,205,.65)';ctx.lineWidth=2;
+  for(const r of [15,28,40]){ctx.beginPath();ctx.arc(0,0,r,Math.PI,0);ctx.stroke();}
+  for(let a=0;a<=6;a++){const th=Math.PI+a*Math.PI/6;
+    ctx.beginPath();ctx.moveTo(Math.cos(th)*15,Math.sin(th)*15);ctx.lineTo(Math.cos(th)*44,Math.sin(th)*44);ctx.stroke();}
+  ctx.fillStyle='#cfe6f4';rr(26,-20,30,20,9);ctx.fill();
+  ctx.fillStyle='#0a2c44';ctx.beginPath();ctx.arc(44,-2,10,Math.PI,0);ctx.fill();ctx.fillRect(34,-2,20,2);
+  ctx.fillStyle='rgba(255,190,90,.95)';ctx.beginPath();ctx.arc(44,-4,4.5,0,6.29);ctx.fill();
+  ctx.restore();
+}
+function drawGroundAndPitch(t){
+  // snowfield around the rink
+  const g=ctx.createLinearGradient(0,180,0,H);
+  g.addColorStop(0,'#b9d9ec');g.addColorStop(.25,'#dceef8');g.addColorStop(1,'#eef7fc');
+  ctx.fillStyle=g;ctx.fillRect(0,188,W,H-188);
+  for(const p of pines)drawPine(p.x,p.y,p.s);
+  drawIgloo(52,706,1.05,false);drawIgloo(1232,706,1.05,true);
+  // rink shadow + ice sheet
+  ctx.fillStyle='rgba(30,80,120,.28)';rr(P.x-14,P.y+6,P.w+28,P.h+26,26);ctx.fill();
+  const ig=ctx.createLinearGradient(P.x,P.y,P.x+P.w,P.y+P.h);
+  ig.addColorStop(0,'#cfeef7');ig.addColorStop(.5,'#a8dcf0');ig.addColorStop(1,'#c4e9f6');
+  ctx.fillStyle=ig;rr(P.x-10,P.y-10,P.w+20,P.h+20,22);ctx.fill();
+  // mowing-style ice bands
+  ctx.save();rr(P.x,P.y,P.w,P.h,14);ctx.clip();
+  for(let i=0;i<12;i++){if(i%2)continue;ctx.fillStyle='rgba(255,255,255,.16)';
+    ctx.fillRect(P.x+i*P.w/12,P.y,P.w/12,P.h);}
+  // aurora reflection sheen sweeping the ice
+  const sheen=ctx.createLinearGradient(P.x+Math.sin(t*.4)*300,P.y,P.x+520+Math.sin(t*.4)*300,P.y+P.h);
+  sheen.addColorStop(0,'rgba(80,255,180,0)');sheen.addColorStop(.5,'rgba(80,255,180,.13)');sheen.addColorStop(1,'rgba(160,110,255,0)');
+  ctx.fillStyle=sheen;ctx.fillRect(P.x,P.y,P.w,P.h);
+  // cracks + skate scratches (seeded)
+  const r=rng(4242);ctx.strokeStyle='rgba(255,255,255,.5)';ctx.lineWidth=1.2;
+  for(let i=0;i<46;i++){const x=P.x+r()*P.w,y=P.y+r()*P.h,a=r()*6.28,l=14+r()*46;
+    ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+Math.cos(a)*l,y+Math.sin(a)*l*.4);ctx.stroke();}
+  ctx.strokeStyle='rgba(90,160,200,.35)';
+  for(let i=0;i<16;i++){let x=P.x+r()*P.w,y=P.y+r()*P.h;ctx.beginPath();ctx.moveTo(x,y);
+    for(let k=0;k<4;k++){x+=(r()-.5)*70;y+=(r()-.5)*36;ctx.lineTo(x,y);}ctx.stroke();}
+  ctx.restore();
+  // lines
+  ctx.strokeStyle='rgba(255,255,255,.95)';ctx.lineWidth=4;
+  ctx.strokeRect(P.x,P.y,P.w,P.h);
+  ctx.beginPath();ctx.moveTo(CX,P.y);ctx.lineTo(CX,P.y+P.h);ctx.stroke();
+  ctx.beginPath();ctx.arc(CX,CY,86,0,6.29);ctx.stroke();
+  ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(CX,CY,6,0,6.29);ctx.fill();
+  for(const s of [0,1]){
+    const bx=s===0?P.x:P.x+P.w-150;
+    ctx.strokeRect(bx,CY-150,150,300);
+    ctx.strokeRect(s===0?P.x:P.x+P.w-58,CY-76,58,152);
+    ctx.beginPath();ctx.arc(s===0?P.x+104:P.x+P.w-104,CY,5,0,6.29);ctx.fill();
+    ctx.beginPath();
+    if(s===0)ctx.arc(P.x+150,CY,64,-.93,.93);else ctx.arc(P.x+P.w-150,CY,64,Math.PI-.93,Math.PI+.93);
+    ctx.stroke();
+  }
+  // corner flags
+  for(const [fx,fy] of [[P.x,P.y],[P.x+P.w,P.y],[P.x,P.y+P.h],[P.x+P.w,P.y+P.h]]){
+    ctx.strokeStyle='#0a4a66';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(fx,fy);ctx.lineTo(fx,fy-30);ctx.stroke();
+    ctx.fillStyle='#ffcf4d';ctx.beginPath();ctx.moveTo(fx,fy-30);ctx.lineTo(fx+(fx<CX?20:-20),fy-23);ctx.lineTo(fx,fy-16);ctx.closePath();ctx.fill();
+  }
+  drawGoal(P.x,-1);drawGoal(P.x+P.w,1);
+}
+function drawGoal(gx,dir){
+  const x0=dir<0?gx-GOAL_D:gx, top=CY-GOAL_H/2;
+  ctx.fillStyle='rgba(240,250,255,.55)';ctx.fillRect(x0,top,GOAL_D,GOAL_H);
+  ctx.strokeStyle='rgba(120,180,215,.8)';ctx.lineWidth=1;
+  for(let i=1;i<4;i++){ctx.beginPath();ctx.moveTo(x0+i*GOAL_D/4,top);ctx.lineTo(x0+i*GOAL_D/4,top+GOAL_H);ctx.stroke();}
+  for(let i=1;i<7;i++){ctx.beginPath();ctx.moveTo(x0,top+i*GOAL_H/7);ctx.lineTo(x0+GOAL_D,top+i*GOAL_H/7);ctx.stroke();}
+  ctx.strokeStyle='#ffffff';ctx.lineWidth=6;ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(gx,top);ctx.lineTo(x0+(dir<0?2:GOAL_D-2),top);
+  ctx.lineTo(x0+(dir<0?2:GOAL_D-2),top+GOAL_H);ctx.lineTo(gx,top+GOAL_H);ctx.stroke();
+  ctx.fillStyle='#ff5a5a';
+  for(const py of [top,top+GOAL_H]){ctx.beginPath();ctx.arc(gx,py,6,0,6.29);ctx.fill();}
+}
+function drawPlayer(p){
+  // etched skate trail
+  for(let i=1;i<p.trail.length;i++){
+    const a=p.trail[i-1],b=p.trail[i];
+    ctx.strokeStyle='rgba(255,255,255,'+(b.a*.55)+')';ctx.lineWidth=3;ctx.lineCap='round';
+    ctx.beginPath();ctx.moveTo(a.x-5,a.y);ctx.lineTo(b.x-5,b.y);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(a.x+5,a.y);ctx.lineTo(b.x+5,b.y);ctx.stroke();
+  }
+  // brake spray
+  if(p.spray>0.05){
+    const r=rng((p.x*7+p.y*13)|0);
+    ctx.fillStyle='rgba(255,255,255,'+(.75*p.spray)+')';
+    for(let i=0;i<16;i++){const a=p.face+Math.PI+(r()-.5)*1.5,d=14+r()*30*p.spray;
+      ctx.beginPath();ctx.arc(p.x+Math.cos(a)*d,p.y+12+Math.sin(a)*d*.45,1.6+r()*2.6,0,6.29);ctx.fill();}
+  }
+  // shadow
+  ctx.fillStyle='rgba(20,70,110,.30)';
+  ctx.beginPath();ctx.ellipse(p.x,p.y+16,17,6,0,0,6.29);ctx.fill();
+  const kit=p.team===0?['#0e9f7a','#eafff5','#ffb02e']:['#6a4fd0','#f2ecff','#7fe3ff'];
+  const gk=p.role==='GK';
+  // legs / skates
+  const stride=Math.sin(tGlobal*11+p.idx*2)*clamp(Math.hypot(p.vx,p.vy)/300,0,1)*7;
+  ctx.strokeStyle='#17344d';ctx.lineWidth=5;ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(p.x-5,p.y+6);ctx.lineTo(p.x-7+stride,p.y+16);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(p.x+5,p.y+6);ctx.lineTo(p.x+7-stride,p.y+16);ctx.stroke();
+  ctx.strokeStyle='#dfeef8';ctx.lineWidth=2.4;
+  ctx.beginPath();ctx.moveTo(p.x-13+stride,p.y+17);ctx.lineTo(p.x-1+stride,p.y+17);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(p.x+1-stride,p.y+17);ctx.lineTo(p.x+13-stride,p.y+17);ctx.stroke();
+  // body (jersey)
+  ctx.fillStyle=gk?'#ffcf4d':kit[0];
+  ctx.beginPath();ctx.arc(p.x,p.y,16,0,6.29);ctx.fill();
+  ctx.lineWidth=3;ctx.strokeStyle=kit[1];ctx.stroke();
+  ctx.fillStyle=kit[1];ctx.fillRect(p.x-16,p.y+3,32,5); // sash stripe
+  ctx.save();ctx.beginPath();ctx.arc(p.x,p.y,16,0,6.29);ctx.clip();
+  ctx.fillStyle=kit[2];ctx.fillRect(p.x-16,p.y-16,32,7);ctx.restore();
+  // arms
+  ctx.strokeStyle=gk?'#e0a81e':kit[0];ctx.lineWidth=5;
+  const fx=Math.cos(p.face),fy=Math.sin(p.face);
+  ctx.beginPath();ctx.moveTo(p.x-13,p.y+2);ctx.lineTo(p.x-19+fx*4,p.y+10+fy*3);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(p.x+13,p.y+2);ctx.lineTo(p.x+19+fx*4,p.y+10+fy*3);ctx.stroke();
+  // head + woolly hat
+  ctx.fillStyle='#f2c49b';ctx.beginPath();ctx.arc(p.x,p.y-13,8.5,0,6.29);ctx.fill();
+  ctx.fillStyle=p.team===0?'#0b6e54':'#4a35a0';
+  ctx.beginPath();ctx.arc(p.x,p.y-15,8.5,Math.PI,0);ctx.fill();
+  ctx.fillRect(p.x-9,p.y-16,18,4);
+  ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(p.x,p.y-24,3.4,0,6.29);ctx.fill();
+  // number
+  text(String(p.idx+1),p.x,p.y-1,13,p.team===0?'#ffffff':'#ffffff','center','800');
+  if(p===controlled&&(state==='play'||state==='goal')){
+    ctx.strokeStyle='#ffd94d';ctx.lineWidth=3.5;
+    ctx.beginPath();ctx.ellipse(p.x,p.y+16,24,9,0,0,6.29);ctx.stroke();
+    const bob=Math.sin(tGlobal*6)*3;
+    ctx.fillStyle='#ffd94d';ctx.beginPath();
+    ctx.moveTo(p.x-8,p.y-42+bob);ctx.lineTo(p.x+8,p.y-42+bob);ctx.lineTo(p.x,p.y-31+bob);
+    ctx.closePath();ctx.fill();
+  }
+  if(ball.owner===p){
+    ctx.strokeStyle='rgba(255,255,255,.85)';ctx.lineWidth=2;ctx.setLineDash([5,5]);
+    ctx.beginPath();ctx.arc(p.x,p.y,21,0,6.29);ctx.stroke();ctx.setLineDash([]);
+  }
+  // teach the ice: when the controlled skater is sliding fast, prompt the brake
+  if(p===controlled&&state==='play'&&!p.braking&&Math.hypot(p.vx,p.vy)>235){
+    ctx.fillStyle='rgba(3,24,44,.82)';rr(p.x-62,p.y-78,124,26,9);ctx.fill();
+    text('SHIFT = BRAKE',p.x,p.y-64,14,'#ffd94d','center','800');
+  }
+  if(p===controlled&&p.braking){
+    ctx.fillStyle='rgba(3,24,44,.82)';rr(p.x-52,p.y-78,104,26,9);ctx.fill();
+    text('BRAKING!',p.x,p.y-64,14,'#7dffc8','center','800');
+  }
+}
+function drawBall(){
+  for(let i=0;i<ball.trail.length;i++){const t=ball.trail[i];
+    ctx.fillStyle='rgba(255,255,255,'+(i/ball.trail.length*.35)+')';
+    ctx.beginPath();ctx.arc(t.x,t.y,ball.r*i/ball.trail.length*.8,0,6.29);ctx.fill();}
+  ctx.fillStyle='rgba(20,70,110,.30)';
+  ctx.beginPath();ctx.ellipse(ball.x,ball.y+10,12,4.5,0,0,6.29);ctx.fill();
+  ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(ball.x,ball.y,ball.r,0,6.29);ctx.fill();
+  ctx.strokeStyle='#9fc6da';ctx.lineWidth=1.6;ctx.stroke();
+  ctx.fillStyle='#123a56';
+  for(let i=0;i<5;i++){const a=ball.spin+i*1.257;
+    ctx.beginPath();ctx.arc(ball.x+Math.cos(a)*6,ball.y+Math.sin(a)*6,3,0,6.29);ctx.fill();}
+  ctx.beginPath();ctx.arc(ball.x,ball.y,3.4,0,6.29);ctx.fill();
+}
+function drawSnow(t){
+  ctx.fillStyle='rgba(255,255,255,.92)';
+  for(const f of flakes){
+    const y=((f.y+t*f.sp)%(H+20))-10;
+    const x=f.x+Math.sin(t*1.1+f.ph)*16;
+    ctx.globalAlpha=.45+.5*((f.r-0.8)/2.4);
+    ctx.beginPath();ctx.arc(x,y,f.r,0,6.29);ctx.fill();
+  }
+  ctx.globalAlpha=1;
+}
+function clockText(){
+  const mins=Math.floor(clock/MATCH*90), secs=Math.floor((clock/MATCH*90-mins)*60);
+  return String(mins).padStart(2,'0')+':'+String(secs).padStart(2,'0');
+}
+function drawHUD(){
+  // scoreboard pill
+  ctx.fillStyle='rgba(3,24,44,.88)';rr(CX-268,16,536,62,16);ctx.fill();
+  ctx.strokeStyle='rgba(120,255,200,.55)';ctx.lineWidth=2;rr(CX-268,16,536,62,16);ctx.stroke();
+  ctx.fillStyle='#0e9f7a';rr(CX-252,28,118,38,10);ctx.fill();
+  ctx.fillStyle='#6a4fd0';rr(CX+134,28,118,38,10);ctx.fill();
+  text('AURORA',CX-193,48,21,'#ffffff','center','800');
+  text('FROST',CX+193,48,21,'#ffffff','center','800');
+  text(score[0]+'  -  '+score[1],CX,42,36,'#ffffff','center','900');
+  text(clockText()+'  ·  '+(state==='end'?'FULL TIME':state==='pause'?'PAUSED':'LIVE'),CX,68,15,'#9fe8ff','center','700');
+  // ice / brake indicator
+  const sp=Math.hypot(controlled.vx,controlled.vy);
+  ctx.fillStyle='rgba(3,24,44,.78)';rr(20,16,196,62,14);ctx.fill();
+  text('ICE DRIFT · SHIFT BRAKES',118,34,13,'#9fe8ff','center','800');
+  ctx.fillStyle='rgba(255,255,255,.18)';rr(36,48,164,12,6);ctx.fill();
+  ctx.fillStyle=controlled.braking?'#ffd94d':'#4dffb8';
+  if(sp>4)rr(36,48,164*clamp(sp/340,0,1),12,6),ctx.fill();
+  text(controlled.braking?'BRAKING!':sp>210?'SLIDING FAST':sp>60?'gliding':'still',118,70,13,'#e8f7ff','center','700');
+  ctx.fillStyle='rgba(3,24,44,.78)';rr(W-232,16,212,62,14);ctx.fill();
+  text('AURORA ICE',W-126,36,18,'#7dffc8','center','900');
+  text('LEAGUE · 5 v 5',W-126,60,15,'#dff6ff','center','800');
+  // controls bar
+  ctx.fillStyle='rgba(3,24,44,.85)';rr(CX-470,H-44,940,34,12);ctx.fill();
+  text('WASD/Arrows skate  ·  SHIFT brake  ·  J/Click pass  ·  K/Space shoot  ·  Tab/Q switch  ·  P pause  ·  R restart',
+       CX,H-27,15,'#e8f7ff','center','700');
+  if(msgTimer>0&&state==='play')text(msg,CX,128,30,'#ffd94d','center','900');
+}
+function panel(w,h){ctx.fillStyle='rgba(2,18,36,.52)';ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='rgba(6,36,60,.94)';rr(CX-w/2,CY-h/2,w,h,24);ctx.fill();
+  ctx.strokeStyle='rgba(120,255,200,.6)';ctx.lineWidth=2.5;rr(CX-w/2,CY-h/2,w,h,24);ctx.stroke();}
+function drawOverlays(t){
+  if(state==='start'){
+    panel(780,430);
+    text('AURORA ICE LEAGUE',CX,CY-158,54,'#7dffc8','center','900');
+    text('Soccer on a frozen arctic lake, under the northern lights',CX,CY-112,20,'#cfeeff','center','600');
+    text('AURORA  vs  FROST',CX,CY-70,30,'#ffffff','center','900');
+    text('The ice is fast and slippery: you drift, the ball glides,',CX,CY-28,19,'#e8f7ff','center','600');
+    text('and stopping takes planning — hold SHIFT to brake in a spray of ice.',CX,CY-2,19,'#e8f7ff','center','600');
+    text('WASD/Arrows skate · J/Click pass · K/Space shoot · Tab/Q switch',CX,CY+42,18,'#9fe8ff','center','700');
+    text('P pause · R restart · 90-minute match (90 seconds)',CX,CY+70,18,'#9fe8ff','center','700');
+    const pulse=.75+.25*Math.sin(t*4);
+    ctx.globalAlpha=pulse;text('PRESS ENTER OR CLICK TO KICK OFF',CX,CY+132,26,'#ffd94d','center','900');ctx.globalAlpha=1;
+  }else if(state==='goal'){
+    const pop=1+Math.max(0,goalTimer-2.1)*.9;
+    ctx.save();ctx.translate(CX,300);ctx.scale(pop,pop);
+    text('GOAL!',0,0,96,goalTeam===0?'#4dffb8':'#b79bff','center','900');
+    ctx.restore();
+    ctx.fillStyle='rgba(3,24,44,.85)';rr(CX-330,352,660,54,14);ctx.fill();
+    text(lastScorer,CX,380,22,'#ffffff','center','800');
+    text('AURORA '+score[0]+' - '+score[1]+' FROST',CX,448,34,'#ffd94d','center','900');
+    // confetti snow burst
+    const r=rng(99);
+    for(let i=0;i<90;i++){const a=r()*6.28,d=r()*330;
+      ctx.fillStyle=i%3?'rgba(255,255,255,.9)':'rgba(120,255,200,.9)';
+      ctx.beginPath();ctx.arc(CX+Math.cos(a)*d,300+Math.sin(a)*d*.55,2+r()*3,0,6.29);ctx.fill();}
+  }else if(state==='pause'){
+    panel(520,240);
+    text('PAUSED',CX,CY-56,48,'#ffffff','center','900');
+    text('The aurora waits. Press P to play on.',CX,CY+2,19,'#cfeeff','center','600');
+    text('AURORA '+score[0]+' - '+score[1]+' FROST · '+clockText(),CX,CY+48,21,'#ffd94d','center','800');
+  }else if(state==='end'){
+    panel(780,420);
+    text('FULL TIME',CX,CY-150,58,'#ffffff','center','900');
+    text('AURORA   '+score[0]+'  -  '+score[1]+'   FROST',CX,CY-84,44,'#ffd94d','center','900');
+    const verdict=score[0]>score[1]?'AURORA WIN under the northern lights!':
+                  score[0]<score[1]?'FROST WIN — the cold takes the cup.':
+                  'A DRAW on the frozen lake. Honours even.';
+    text(verdict,CX,CY-26,24,'#7dffc8','center','800');
+    text('Final whistle at '+clockText()+' · igloos, pines and falling snow',CX,CY+16,18,'#cfeeff','center','600');
+    const pulse=.75+.25*Math.sin(t*4);
+    ctx.globalAlpha=pulse;text('PRESS R OR ENTER FOR A REMATCH',CX,CY+96,25,'#ffd94d','center','900');ctx.globalAlpha=1;
+  }
+}
+function draw(t){
+  ctx.save();
+  if(shake>0)ctx.translate((Math.random()-.5)*shake,(Math.random()-.5)*shake);
+  drawSky(t);
+  drawGroundAndPitch(t);
+  // players sorted by y for simple depth
+  const sorted=[...players].sort((a,b)=>a.y-b.y);
+  for(const p of sorted)drawPlayer(p);
+  drawBall();
+  drawSnow(t);
+  ctx.restore();
+  drawHUD();
+  drawOverlays(t);
+}
+
+// ---- input ----
+addEventListener('keydown',e=>{
+  audio();
+  if(['Tab','Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code))e.preventDefault();
+  if(e.repeat){keys[e.code]=true;return;}
+  keys[e.code]=true;
+  if(state==='start'&&(e.code==='Enter'||e.code==='Space'))resetMatch();
+  else if(state==='end'&&(e.code==='KeyR'||e.code==='Enter'))resetMatch();
+  else if(e.code==='KeyR'&&state!=='start')resetMatch();
+  else if(e.code==='KeyP'){if(state==='play')state='pause';else if(state==='pause')state='play';}
+  else if(state==='play'){
+    if((e.code==='Tab'||e.code==='KeyQ')&&switchCd<=0){
+      // switch to the aurora skater nearest the ball (not current, not GK)
+      const cands=aurora.filter(p=>p!==controlled&&p.role!=='GK')
+        .sort((a,b)=>dist(a,ball)-dist(b,ball));
+      if(cands.length)controlled=cands[0];
+      switchCd=.18;tone(880,.06,'sine',.05);
+    }
+    if(e.code==='KeyJ'&&ball.owner===controlled)passBall(controlled);
+    if((e.code==='KeyK'||e.code==='Space')&&ball.owner===controlled)shootBall(controlled);
+  }
+});
+addEventListener('keyup',e=>{keys[e.code]=false;});
+cv.addEventListener('pointerdown',e=>{
+  audio();
+  if(state==='start'||state==='end'){resetMatch();return;}
+  if(state==='play'&&ball.owner===controlled)passBall(controlled);
+});
+
+// ---- deterministic screenshot scenes: ?shot=start|play|goal|end ----
+const shot=new URLSearchParams(location.search).get('shot');
+function poseScene(kind){
+  kickoff(0);
+  // spread both teams in a lively mid-play shape with skate trails
+  const pose=[[300,300],[430,250],[430,560],[590,405],[760,360],
+              [980,405],[850,250],[850,560],[690,470],[520,300]];
+  players.forEach((p,i)=>{p.x=pose[i][0];p.y=pose[i][1];
+    p.face=p.team===0?.25:Math.PI-.25;p.vx=p.team===0?150:-150;p.vy=(i%3-1)*40;
+    p.trail=[];for(let k=12;k>0;k--)p.trail.push({x:p.x-p.vx*k*.045,y:p.y+13-p.vy*k*.045,a:k/14});});
+  controlled=aurora[4];
+  ball.owner=aurora[4];ball.x=aurora[4].x+24;ball.y=aurora[4].y+6;
+  ball.trail=[];for(let k=8;k>0;k--)ball.trail.push({x:ball.x-k*9,y:ball.y+k*2});
+  if(kind==='start'){state='start';score=[0,0];clock=0;}
+  if(kind==='play'){state='play';score=[2,2];clock=MATCH*63.4/90;}
+  if(kind==='goal'){state='goal';score=[3,2];clock=MATCH*78/90;goalTeam=0;goalTimer=2.2;
+    lastScorer='AURORA scores under the northern lights!';
+    ball.owner=null;ball.x=P.x+P.w+16;ball.y=CY-18;controlled=aurora[4];}
+  if(kind==='end'){state='end';score=[3,2];clock=MATCH;}
+}
+if(shot){poseScene(shot);draw(7.3);}
+else{
+  kickoff(0);state='start';
+  let last=performance.now();
+  const loop=now=>{
+    const dt=Math.min(.033,(now-last)/1000);last=now;
+    update(dt);draw(tGlobal);
+    requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
